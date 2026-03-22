@@ -1,0 +1,58 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# docker-compose.gpu.yml
+#
+# GPU override file — merge with docker-compose.yml:
+#   docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d
+#
+# Prerequisites:
+#   - NVIDIA driver ≥ 525 on host
+#   - nvidia-container-toolkit installed
+#     (https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/install-guide.html)
+#   - Verify with: docker run --rm --gpus all nvidia/cuda:12.1.1-base-ubuntu22.04 nvidia-smi
+# ─────────────────────────────────────────────────────────────────────────────
+
+services:
+  ocr-service:
+    build:
+      context: ./apps/ocr-service
+      dockerfile: Dockerfile          # GPU Dockerfile
+    container_name: thai-ocr-service-gpu
+
+    # ── Grant container access to all GPUs ────────────────────────────────────
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all              # "all" or a specific count like 1
+              capabilities: [gpu]
+
+    environment:
+      USE_GPU: "auto"                 # auto-detect CUDA; set "false" to force CPU
+      GPU_DEVICE: "0"                 # which GPU index to use
+      NUM_THREADS: "4"
+      CUDA_VISIBLE_DEVICES: "0"
+      EASYOCR_MODEL_DIR: /data/poc/models/easyocr
+      DOCLING_MODEL_DIR: /data/poc/models/docling
+
+    volumes:
+      - ./apps/ocr-service:/app
+      - poc_storage:/data/poc
+
+    ports:
+      - "8010:8010"
+
+# ── Example full-stack GPU compose ────────────────────────────────────────────
+#
+# If you want a self-contained GPU stack, copy the relevant service blocks here:
+#
+# services:
+#   laravel-app:    <same as docker-compose.yml>
+#   laravel-vite:   <same as docker-compose.yml>
+#   queue-worker:   <same as docker-compose.yml>
+#   redis:          <same as docker-compose.yml>
+#   ocr-service:    <GPU block above>
+#
+# volumes:
+#   poc_storage:
+#   vite_node_modules:

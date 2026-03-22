@@ -1,18 +1,34 @@
-from pathlib import Path
-import warnings
+from __future__ import annotations
 
-import fitz
+import logging
+import warnings
+from pathlib import Path
+
+import fitz  # PyMuPDF
 import cv2
 import numpy as np
 
-# Suppress torch pin_memory warnings when no GPU is available
+# Suppress torch pin_memory warnings when running on CPU
 warnings.filterwarnings("ignore", message=".*pin_memory.*")
+
+logger = logging.getLogger(__name__)
 
 
 class OcrPipeline:
+    """EasyOCR-based pipeline for scanned PDF pages.
+
+    GPU behaviour is controlled by ``Settings.gpu_enabled``:
+    - USE_GPU=auto  → use CUDA if torch.cuda.is_available()
+    - USE_GPU=true  → force CUDA (raise if unavailable)
+    - USE_GPU=false → force CPU
+    """
+
     def __init__(self, data_root: Path) -> None:
         self.data_root = data_root
         self._reader = None
+        self._gpu_enabled: bool | None = None  # resolved lazily
+
+    # ── public API ────────────────────────────────────────────────────────────
 
     def extract_scanned_pdf(self, file_path: Path, document_id: str) -> list[dict]:
         doc = fitz.open(file_path)
@@ -21,13 +37,8 @@ class OcrPipeline:
         for page_index, page in enumerate(doc, start=1):
             image_path = self._render_page_image(page, document_id, page_index)
             lines = self._ocr_image(image_path)
-            
-            # Detect table regions in the image
             table_regions = self._detect_table_regions(image_path)
-            
-            # Group OCR results by table regions
             blocks = self._group_ocr_results_by_tables(lines, table_regions, page_index)
-
             pages.append(
                 {
                     "page_no": page_index,
@@ -39,196 +50,166 @@ class OcrPipeline:
         doc.close()
         return pages
 
+    # ── table detection (CPU, OpenCV) ─────────────────────────────────────────
+
     def _detect_table_regions(self, image_path: Path) -> list[dict]:
-        """Detect table regions in an image using OpenCV."""
         try:
             image = cv2.imread(str(image_path))
             if image is None:
                 return []
-            
+
             gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-            
-            # Apply threshold to get binary image
             _, binary = cv2.threshold(gray, 150, 255, cv2.THRESH_BINARY)
-            
-            # Detect horizontal and vertical lines
-            horizontal_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (40, 1))
-            vertical_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, 40))
-            
-            horizontal_lines = cv2.morphologyEx(binary, cv2.MORPH_OPEN, horizontal_kernel)
-            vertical_lines = cv2.morphologyEx(binary, cv2.MORPH_OPEN, vertical_kernel)
-            
-            # Combine horizontal and vertical lines
-            combined = cv2.add(horizontal_lines, vertical_lines)
-            
-            # Find contours
+
+            h_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (40, 1))
+            v_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, 40))
+            h_lines = cv2.morphologyEx(binary, cv2.MORPH_OPEN, h_kernel)
+            v_lines = cv2.morphologyEx(binary, cv2.MORPH_OPEN, v_kernel)
+            combined = cv2.add(h_lines, v_lines)
+
             contours, _ = cv2.findContours(combined, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)
-            
-            table_regions = []
-            for contour in contours:
-                x, y, w, h = cv2.boundingRect(contour)
-                # Filter by minimum size to avoid noise
+            regions = []
+            for c in contours:
+                x, y, w, h = cv2.boundingRect(c)
                 if w > 100 and h > 50:
-                    table_regions.append({
-                        "x": float(x),
-                        "y": float(y),
-                        "width": float(w),
-                        "height": float(h),
-                    })
-            
-            return table_regions
+                    regions.append({"x": float(x), "y": float(y), "width": float(w), "height": float(h)})
+            return regions
         except Exception:
             return []
 
-    def _group_ocr_results_by_tables(self, lines: list[dict], table_regions: list[dict], page_index: int) -> list[dict]:
-        """Group OCR results by detected table regions and create table blocks."""
+    # ── OCR block assembly ────────────────────────────────────────────────────
+
+    def _group_ocr_results_by_tables(
+        self, lines: list[dict], table_regions: list[dict], page_index: int
+    ) -> list[dict]:
         blocks: list[dict] = []
-        used_line_indices = set()
+        used: set[int] = set()
         reading_order = 1
-        
-        # Process each detected table region
+
         for region in table_regions:
-            table_lines, new_used_indices = self._collect_lines_in_region(lines, region, used_line_indices)
-            
+            table_lines, used = self._collect_lines_in_region(lines, region, used)
             if table_lines:
-                table_block = self._create_table_block_from_lines(table_lines, page_index, reading_order)
-                if table_block:
-                    blocks.append(table_block)
+                block = self._create_table_block_from_lines(table_lines, page_index, reading_order)
+                if block:
+                    blocks.append(block)
                     reading_order += 1
-                    used_line_indices = new_used_indices
-        
-        # Add remaining lines as regular blocks
-        reading_order = self._add_remaining_lines(blocks, lines, used_line_indices, page_index, reading_order)
-        
+
+        reading_order = self._add_remaining_lines(blocks, lines, used, page_index, reading_order)
         return blocks
 
-    def _collect_lines_in_region(self, lines: list[dict], region: dict, used_indices: set) -> tuple:
-        """Collect lines that fall within a table region."""
-        table_lines = []
-        new_used = set(used_indices)
-        
+    def _collect_lines_in_region(
+        self, lines: list[dict], region: dict, used: set[int]
+    ) -> tuple[list[dict], set[int]]:
+        found, new_used = [], set(used)
         for idx, line in enumerate(lines):
-            if idx in used_indices:
+            if idx in used:
                 continue
             if self._bbox_in_region(line["bbox"], region):
-                table_lines.append(line)
+                found.append(line)
                 new_used.add(idx)
-        
-        return table_lines, new_used
+        return found, new_used
 
-    def _add_remaining_lines(self, blocks: list[dict], lines: list[dict], used_indices: set, page_index: int, start_order: int) -> int:
-        """Add remaining lines as regular paragraph blocks."""
-        reading_order = start_order
-        
+    def _add_remaining_lines(
+        self,
+        blocks: list[dict],
+        lines: list[dict],
+        used: set[int],
+        page_index: int,
+        start_order: int,
+    ) -> int:
+        order = start_order
         for idx, line in enumerate(lines):
-            if idx not in used_indices:
-                blocks.append({
-                    "block_id": f"{page_index}-{reading_order}",
-                    "type": "paragraph" if reading_order > 1 else "title",
-                    "reading_order": reading_order,
-                    "raw_text": line["text"],
-                    "bbox": line["bbox"],
-                    "confidence": line["confidence"],
-                    "flags": ["ocr_scan"],
-                })
-                reading_order += 1
-        
-        return reading_order
+            if idx not in used:
+                blocks.append(
+                    {
+                        "block_id": f"{page_index}-{order}",
+                        "type": "paragraph" if order > 1 else "title",
+                        "reading_order": order,
+                        "raw_text": line["text"],
+                        "bbox": line["bbox"],
+                        "confidence": line["confidence"],
+                        "flags": ["ocr_scan"],
+                    }
+                )
+                order += 1
+        return order
 
-    def _bbox_in_region(self, bbox: list, region: dict) -> bool:
-        """Check if a bounding box is within a table region."""
+    @staticmethod
+    def _bbox_in_region(bbox: list | None, region: dict) -> bool:
         if not bbox:
             return False
-        
         x0, y0, x1, y1 = bbox
-        region_x = region["x"]
-        region_y = region["y"]
-        region_x1 = region_x + region["width"]
-        region_y1 = region_y + region["height"]
-        
-        # Check if center of bbox is within region
-        center_x = (x0 + x1) / 2
-        center_y = (y0 + y1) / 2
-        
-        return region_x <= center_x <= region_x1 and region_y <= center_y <= region_y1
+        rx0, ry0 = region["x"], region["y"]
+        rx1, ry1 = rx0 + region["width"], ry0 + region["height"]
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        return rx0 <= cx <= rx1 and ry0 <= cy <= ry1
 
-    def _create_table_block_from_lines(self, lines: list[dict], page_index: int, reading_order: int) -> dict | None:
-        """Create a table block from grouped OCR lines."""
+    # ── table block builder ───────────────────────────────────────────────────
+
+    def _create_table_block_from_lines(
+        self, lines: list[dict], page_index: int, reading_order: int
+    ) -> dict | None:
         if not lines:
             return None
-        
         sorted_lines = sorted(lines, key=lambda l: (l["bbox"][1], l["bbox"][0]))
         rows = self._group_lines_into_rows(sorted_lines)
-        
         if not rows:
             return None
-        
         table_rows = self._convert_rows_to_cells(rows)
-        
         if not table_rows:
             return None
-        
         return self._build_table_block(table_rows, sorted_lines, page_index, reading_order)
 
-    def _group_lines_into_rows(self, sorted_lines: list[dict]) -> list[list[dict]]:
-        """Group sorted lines into rows based on y position."""
+    @staticmethod
+    def _group_lines_into_rows(sorted_lines: list[dict]) -> list[list[dict]]:
         rows: list[list[dict]] = []
-        current_row: list[dict] = []
-        last_y = None
-        row_height_threshold = 30
-        
+        current: list[dict] = []
+        last_y: float | None = None
+        threshold = 30.0
+
         for line in sorted_lines:
-            y_pos = line["bbox"][1]
-            
-            if last_y is not None and abs(y_pos - last_y) > row_height_threshold:
-                if current_row:
-                    rows.append(current_row)
-                current_row = []
-            
-            current_row.append(line)
-            last_y = y_pos
-        
-        if current_row:
-            rows.append(current_row)
-        
+            y = line["bbox"][1]
+            if last_y is not None and abs(y - last_y) > threshold:
+                if current:
+                    rows.append(current)
+                current = []
+            current.append(line)
+            last_y = y
+
+        if current:
+            rows.append(current)
         return rows
 
-    def _convert_rows_to_cells(self, rows: list[list[dict]]) -> list[list[dict]]:
-        """Convert grouped lines into table cell structure."""
-        table_rows: list[list[dict]] = []
-        
+    @staticmethod
+    def _convert_rows_to_cells(rows: list[list[dict]]) -> list[list[dict]]:
+        result = []
         for row_lines in rows:
-            row_lines_sorted = sorted(row_lines, key=lambda l: l["bbox"][0])
-            table_row: list[dict] = []
-            
-            for line in row_lines_sorted:
-                table_row.append({
-                    "text": line["text"],
-                    "colspan": 1,
-                    "rowspan": 1,
-                    "alignment": None,
-                })
-            
-            if table_row:
-                table_rows.append(table_row)
-        
-        return table_rows
+            sorted_row = sorted(row_lines, key=lambda l: l["bbox"][0])
+            result.append(
+                [{"text": l["text"], "colspan": 1, "rowspan": 1, "alignment": None} for l in sorted_row]
+            )
+        return result
 
-    def _build_table_block(self, table_rows: list[list[dict]], sorted_lines: list[dict], page_index: int, reading_order: int) -> dict:
-        """Build complete table block structure."""
-        headers = [cell["text"] for cell in table_rows[0]] if table_rows else []
-        body = [[cell["text"] for cell in row] for row in table_rows[1:]] if len(table_rows) > 1 else []
+    def _build_table_block(
+        self,
+        table_rows: list[list[dict]],
+        sorted_lines: list[dict],
+        page_index: int,
+        reading_order: int,
+    ) -> dict:
+        headers = [c["text"] for c in table_rows[0]] if table_rows else []
+        body = [[c["text"] for c in r] for r in table_rows[1:]] if len(table_rows) > 1 else []
         html = self._build_table_html(table_rows)
-        raw_text = "\n".join("\t".join(cell["text"] for cell in row) for row in table_rows)
-        merged_bbox = self._merge_bboxes([line["bbox"] for line in sorted_lines])
-        
+        raw_text = "\n".join("\t".join(c["text"] for c in r) for r in table_rows)
+        merged_bbox = self._merge_bboxes([l["bbox"] for l in sorted_lines])
+
         return {
             "block_id": f"{page_index}-{reading_order}",
             "type": "table",
             "reading_order": reading_order,
             "raw_text": raw_text,
             "bbox": merged_bbox,
-            "confidence": float(np.mean([line["confidence"] for line in sorted_lines])),
+            "confidence": float(np.mean([l["confidence"] for l in sorted_lines])),
             "flags": ["ocr_scan", "table_detected"],
             "meta": {
                 "table": {
@@ -252,82 +233,87 @@ class OcrPipeline:
 
     @staticmethod
     def _merge_bboxes(bboxes: list) -> list | None:
-        """Merge multiple bounding boxes into one."""
-        if not bboxes:
+        valid = [b for b in bboxes if b]
+        if not valid:
             return None
-        
-        x_coords = [bbox[0] for bbox in bboxes if bbox]
-        y_coords = [bbox[1] for bbox in bboxes if bbox]
-        x1_coords = [bbox[2] for bbox in bboxes if bbox]
-        y1_coords = [bbox[3] for bbox in bboxes if bbox]
-        
-        if not x_coords:
-            return None
-        
-        return [min(x_coords), min(y_coords), max(x1_coords), max(y1_coords)]
+        return [
+            min(b[0] for b in valid),
+            min(b[1] for b in valid),
+            max(b[2] for b in valid),
+            max(b[3] for b in valid),
+        ]
 
     @staticmethod
     def _build_table_html(rows: list[list[dict]]) -> str:
-        """Build HTML table from rows."""
-        html_rows: list[str] = []
-        
-        for row_index, row in enumerate(rows):
-            rendered_cells: list[str] = []
-            cell_tag = "th" if row_index == 0 else "td"
-            
-            for cell in row:
-                text = str(cell.get("text", "")).replace("<", "&lt;").replace(">", "&gt;")
-                rendered_cells.append(f"<{cell_tag}>{text}</{cell_tag}>")
-            
-            html_rows.append("<tr>" + "".join(rendered_cells) + "</tr>")
-        
+        html_rows = []
+        for ri, row in enumerate(rows):
+            tag = "th" if ri == 0 else "td"
+            cells = "".join(
+                f"<{tag}>{str(c.get('text', '')).replace('<', '&lt;').replace('>', '&gt;')}</{tag}>"
+                for c in row
+            )
+            html_rows.append(f"<tr>{cells}</tr>")
         return "<table><tbody>" + "".join(html_rows) + "</tbody></table>"
+
+    # ── page rendering ────────────────────────────────────────────────────────
 
     def _render_page_image(self, page: fitz.Page, document_id: str, page_no: int) -> Path:
         page_dir = self.data_root / "pages" / document_id
         page_dir.mkdir(parents=True, exist_ok=True)
         output_path = page_dir / f"page-{page_no}.png"
-
+        # 2× zoom for better OCR accuracy
         pix = page.get_pixmap(matrix=fitz.Matrix(2.0, 2.0))
         pix.save(output_path)
         return output_path
 
+    # ── EasyOCR reader (GPU auto-detect) ──────────────────────────────────────
+
     def _ocr_image(self, image_path: Path) -> list[dict]:
         reader = self._ensure_reader()
         result = reader.readtext(str(image_path), detail=1, paragraph=True)
-
         if not result:
             return [{"text": "", "bbox": None, "confidence": 0.0}]
 
         lines: list[dict] = []
         for item in result:
-            # EasyOCR may return (bbox, text, confidence) or (bbox, text)
             if len(item) == 3:
                 bbox, text, confidence = item
             elif len(item) == 2:
                 bbox, text = item
-                confidence = 0.95  # default confidence when not provided
+                confidence = 0.95
             else:
                 continue
-            
-            x_values = [point[0] for point in bbox]
-            y_values = [point[1] for point in bbox]
+            xs = [p[0] for p in bbox]
+            ys = [p[1] for p in bbox]
             lines.append(
                 {
                     "text": str(text).strip(),
-                    "bbox": [float(min(x_values)), float(min(y_values)), float(max(x_values)), float(max(y_values))],
+                    "bbox": [float(min(xs)), float(min(ys)), float(max(xs)), float(max(ys))],
                     "confidence": float(confidence),
                 }
             )
-
         return lines
 
     def _ensure_reader(self):
-        if self._reader is None:
-            import easyocr
+        if self._reader is not None:
+            return self._reader
 
-            self._reader = easyocr.Reader(["th", "en"], gpu=False, 
-                                       detector=True, recognizer=True,
-                                       verbose=False)
+        from app.core.config import get_settings  # avoid circular import at module level
 
+        settings = get_settings()
+        gpu = settings.gpu_enabled
+        model_dir = settings.easyocr_model_dir
+
+        import easyocr  # type: ignore
+
+        logger.info("Initialising EasyOCR (gpu=%s, model_dir=%s)", gpu, model_dir)
+        self._reader = easyocr.Reader(
+            ["th", "en"],
+            gpu=gpu,
+            model_storage_directory=model_dir,
+            detector=True,
+            recognizer=True,
+            verbose=False,
+        )
+        logger.info("EasyOCR ready (gpu=%s)", gpu)
         return self._reader

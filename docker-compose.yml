@@ -60,6 +60,12 @@ services:
       - poc_storage:/data/poc
     env_file:
       - .env
+    environment:
+      # ถ้า host มี GPU: ตั้ง NVIDIA_VISIBLE_DEVICES=all ใน .env
+      # ถ้าไม่มี GPU: ไม่ต้องตั้งอะไร entrypoint จัดการเอง
+      - NVIDIA_VISIBLE_DEVICES=${NVIDIA_VISIBLE_DEVICES:-void}
+      - GPU_DEVICE=${GPU_DEVICE:-0}
+    # runtime: nvidia  ← อย่าใส่ตรงนี้ จะ error บน server ที่ไม่มี GPU
     ports:
       - "8010:8010"
 

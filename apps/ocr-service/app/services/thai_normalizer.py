@@ -22,23 +22,27 @@ _THAI_OCR_FIXES_RAW: dict[str, str] = {
     "ม าตรา": "มาตรา",
 
     # ── sara am (ำ) — explicit common words ─────────────────────────────────
-    # Longer compound patterns first
+    # Longer compound patterns first (must precede any shorter prefix they share)
     "ส านักงาน": "สำนักงาน",
     "ส านักหอสมุด": "สำนักหอสมุด",
     "ส านัก": "สำนัก",
     "ก าหนด": "กำหนด",
     "อ านวย": "อำนวย",
+    "อ านาจ": "อำนาจ",
     "ด าเนิน": "ดำเนิน",
     "ด าริ": "ดำริ",
     "ช าระ": "ชำระ",
     "จ านวน": "จำนวน",
     "จ าเป็น": "จำเป็น",
     "จ าลอง": "จำลอง",
-    "จ าก": "จำก",    # จากัด ฯลฯ
+    "จ ากัด": "จำกัด",
     "ท าการ": "ทำการ",
     "ท างาน": "ทำงาน",
+    "ท าให้": "ทำให้",
     "ท า": "ทำ",
     "น าเสนอ": "นำเสนอ",
+    "น าออก": "นำออก",
+    "น าไป": "นำไป",
     "น า": "นำ",
     "ถ่ายท า": "ถ่ายทำ",
     "ส า": "สำ",
@@ -49,14 +53,10 @@ _THAI_OCR_FIXES_RAW: dict[str, str] = {
     "จ า": "จำ",
     "ค า": "คำ",
     "ต า": "ตำ",
-    "ม า": "มำ",
-    "ห า": "หำ",
-    "พ า": "พำ",
-    "บ า": "บำ",
-    "ย า": "ยำ",
-    "ร า": "รำ",
-    "ล า": "ลำ",
-    "ว า": "วำ",
+    # NOTE: "ม า", "ห า", "พ า", "บ า", "ย า", "ร า", "ล า", "ว า"
+    # are intentionally OMITTED — they are common Thai words/particles
+    # (มา, หา, พา, บ่า, ยา, รา, ลา, ว่า) and the false-positive rate
+    # far exceeds the sara-am correction benefit for normal PDF text.
 
     # ── misplaced combining-vowel sequences (not valid Thai → safe) ──────────
     "รปู": "รูป",

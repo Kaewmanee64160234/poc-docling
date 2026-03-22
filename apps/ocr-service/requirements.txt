@@ -1,15 +1,55 @@
-fastapi
-uvicorn[standard]
-pydantic
-pydantic-settings
-python-multipart
-httpx
-orjson
-numpy
-Pillow
-PyMuPDF
-pythainlp
-easyocr
-opencv-python-headless
-docling
-pytest
+# ─────────────────────────────────────────────────────────────────────────────
+# Thai Legal OCR Service — Python dependencies
+#
+# PDF extraction stack (tier order):
+#   1. docling          → full layout AI + TableFormer (GPU optional)
+#   2. docling-parse    → C++ PDF parser, correct Thai ToUnicode CMap ★ NEW
+#   3. PyMuPDF          → last-resort fallback
+#
+# GPU builds require CUDA 12.1+ on host.
+# Set USE_GPU=false in .env to run without torch-cuda.
+# ─────────────────────────────────────────────────────────────────────────────
+
+# ── Web framework ─────────────────────────────────────────────────────────────
+fastapi>=0.111.0,<1.0.0
+uvicorn[standard]>=0.30.0,<1.0.0
+pydantic>=2.7.0,<3.0.0
+pydantic-settings>=2.2.0,<3.0.0
+python-multipart>=0.0.9
+httpx>=0.27.0
+orjson>=3.10.0
+
+# ── PDF / document parsing ────────────────────────────────────────────────────
+# Tier 1: Docling full model (layout AI)
+docling>=2.18.0
+
+# Tier 2: docling-parse — C++ PDF low-level parser
+# - แก้ Thai ToUnicode CMap ได้ถูกต้อง
+# - ให้ char/word/line level พร้อม bbox
+# - เร็วกว่า PyMuPDF เพราะเป็น C++ native
+# - docling ใช้ lib นี้ภายในอยู่แล้ว (ไม่เพิ่ม dependency จริงๆ)
+docling-parse>=3.0.0
+docling-core>=2.18.0
+
+# Tier 3: PyMuPDF fallback + table detection
+PyMuPDF>=1.24.0,<2.0.0
+
+# ── OCR (scanned PDF) ──────────────────────────────────────────────────────────
+easyocr>=1.7.1
+
+# ── Deep learning (CUDA 12.1) — comment out for CPU-only ─────────────────────
+--extra-index-url https://download.pytorch.org/whl/cu121
+torch>=2.3.0
+torchvision>=0.18.0
+
+# ── Computer vision ───────────────────────────────────────────────────────────
+opencv-python-headless>=4.9.0
+numpy>=1.26.0,<3.0.0
+Pillow>=10.3.0
+
+# ── Thai NLP ─────────────────────────────────────────────────────────────────
+pythainlp>=5.0.0
+unicodedata2>=15.1.0
+
+# ── Utilities ─────────────────────────────────────────────────────────────────
+python-dotenv>=1.0.0
